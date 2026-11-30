@@ -98,9 +98,9 @@ details.cfg summary{cursor:pointer;min-height:44px;display:flex;align-items:cent
       <select id="mod"></select></div>
     <div><label class="f" for="file">Arquivo do relato</label>
       <div class="drop" id="drop" tabindex="0" role="button" aria-label="Escolher arquivo .docx">
-        <span><b>Arraste o .docx ou clique aqui</b><br><small id="fname">Apenas .docx (salve .doc como .docx)</small></span>
+        <span><b>Arraste o .docx ou clique aqui</b><br><small id="fname">Arquivo .docx, .odt ou .doc</small></span>
       </div>
-      <input type="file" id="file" accept=".docx" hidden></div>
+      <input type="file" id="file" accept=".docx,.odt,.doc" hidden></div>
   </div>
   <details class="cfg"><summary>Regras da feira (editáveis)</summary>
     <div class="cfgg">
@@ -220,7 +220,7 @@ function estPages(seq,sec){
         h+=rh+60}
       continue}
     const el=x.el,pPr=kid(el,"pPr");lrpb+=el.getElementsByTagNameNS(W,"lastRenderedPageBreak").length;
-    if(kid(pPr,"pageBreakBefore")&&h>0){close();forced++}
+    {const pb=kid(pPr,"pageBreakBefore");if(pb&&onoff(pb)!==false&&h>0){close();forced++}}
     const sz=szOf(x.runs),w=g.W-(x.left||0)-(x.right||0)-Math.max(0,x.first||0);
     h+=(x.before||0)+(x.text.trim()||!x.draw?nLines(x.text,w,sz)*lh(sz,x.line):0)+(x.after||0);
     for(const d of el.getElementsByTagNameNS("http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing","inline")){const e=kid(d,"extent");h+=(+(e&&e.getAttribute("cy"))||0)/635}
@@ -233,9 +233,7 @@ function estPages(seq,sec){
   return{pages:Math.max(1,pages),lrpb};
 }
 
-async function review(buf,fileName){
-  const cfg={ev:$("c_ev").value.trim()||"Feira de Matemática",min:+$("c_min").value||1000,pg:+$("c_pg").value||7};
-  const cmOf=t=>(t/567).toFixed(2).replace(".",",");
+async function modelDocx(buf){
   const files=await unzip(buf,n=>/^word\/(document|styles|header\d*|footer\d*)\.xml$/.test(n)||n==="docProps/app.xml");
   if(!files["word/document.xml"])throw new Error("Não encontrei o conteúdo do documento dentro do arquivo.");
   const S=parseStyles(files["word/styles.xml"]),D=xml(files["word/document.xml"]),body=D.getElementsByTagNameNS(W,"body")[0];
@@ -244,6 +242,164 @@ async function review(buf,fileName){
     if(el.localName==="p"){const p=readPara(el,S,false);p.draw=el.getElementsByTagNameNS(W,"drawing").length+el.getElementsByTagName("w:pict").length>0;seq.push(p)}
     else if(el.localName==="tbl"){const tp=kid(el,"tblPr");seq.push({tbl:true,el,jc:at(kid(tp,"jc"),"val"),rows:el.getElementsByTagNameNS(W,"tr").length,cells:[...el.getElementsByTagNameNS(W,"p")].map(p=>readPara(p,S,true))})}
   }
+  const sp=D.getElementsByTagNameNS(W,"sectPr"),sec=sp[sp.length-1],pg=kid(sec,"pgSz"),mar=kid(sec,"pgMar");
+  const geo={pw:+at(pg,"w"),ph:+at(pg,"h"),top:+at(mar,"top"),bottom:+at(mar,"bottom"),left:+at(mar,"left"),right:+at(mar,"right")};
+  const hf=Object.keys(files).filter(k=>/header|footer/.test(k)).map(k=>files[k]).join("");
+  const est=estPages(seq,sec),appP=+((files["docProps/app.xml"]||"").match(/<Pages>(\d+)<\/Pages>/)||[])[1]||0;
+  const sure=appP>1||est.lrpb>0,pages=appP>1?appP:est.lrpb>0?est.lrpb+1:est.pages;
+  return{kind:"docx",seq,geo,hasPage:/\bPAGE\b/.test(hf),pages,sure};
+}
+
+/* ---------- leitura de .odt (LibreOffice/OpenOffice) ---------- */
+// Lê content.xml, styles.xml e meta.xml e devolve o mesmo modelo usado para o .docx (medidas em twips, tamanhos em meios-pontos).
+async function modelOdt(buf){
+  const files=await unzip(buf,n=>/^(content|styles|meta)\.xml$/.test(n));
+  if(!files["content.xml"])throw new Error("Não encontrei o conteúdo do documento dentro do arquivo .odt.");
+  const NS={text:"urn:oasis:names:tc:opendocument:xmlns:text:1.0",style:"urn:oasis:names:tc:opendocument:xmlns:style:1.0",fo:"urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0",table:"urn:oasis:names:tc:opendocument:xmlns:table:1.0",draw:"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0",office:"urn:oasis:names:tc:opendocument:xmlns:office:1.0",svg:"urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0",meta:"urn:oasis:names:tc:opendocument:xmlns:meta:1.0"};
+  const A=(el,ns,n)=>el?el.getAttributeNS(NS[ns],n)||el.getAttribute(ns+":"+n):null;
+  const tw=v=>{if(v==null||v==="")return null;const m=String(v).match(/^(-?[\d.]+)\s*(cm|mm|in|pt|pc|px)?$/);if(!m)return null;const x=+m[1],u=m[2]||"pt";return Math.round(x*(u==="cm"?567:u==="mm"?56.7:u==="in"?1440:u==="pc"?240:u==="px"?15:20))};
+  const C=xml(files["content.xml"]),S=xml(files["styles.xml"]||"<a/>"),Mt=xml(files["meta.xml"]||"<a/>");
+  // fontes declaradas
+  const faces={};for(const d of [C,S])for(const f of d.getElementsByTagNameNS(NS.style,"font-face"))faces[A(f,"style","name")]=(A(f,"svg","font-family")||A(f,"style","name")||"").replace(/['"]/g,"");
+  // estilos: nome -> {parent, p:{...}, r:{...}}
+  const sty={},def={p:{},r:{}};
+  const readProps=st=>{const pp=[...st.children].find(c=>c.localName==="paragraph-properties"),tp=[...st.children].find(c=>c.localName==="text-properties");const p={},r={};
+    if(pp){const ta=A(pp,"fo","text-align");if(ta)p.jc=/justify/.test(ta)?"both":/center/.test(ta)?"center":/end|right/.test(ta)?"right":"left";
+      const lh=A(pp,"fo","line-height");if(lh){if(/%$/.test(lh))p.line=Math.round(parseFloat(lh)*2.4);else if(tw(lh))p.line=tw(lh)}
+      const ti=tw(A(pp,"fo","text-indent"));if(ti!=null)p.first=ti;const ml=tw(A(pp,"fo","margin-left"));if(ml!=null)p.left=ml;const mr=tw(A(pp,"fo","margin-right"));if(mr!=null)p.right=mr;
+      const mt=tw(A(pp,"fo","margin-top"));if(mt!=null)p.before=mt;const mb=tw(A(pp,"fo","margin-bottom"));if(mb!=null)p.after=mb;
+      if(A(pp,"fo","break-before")==="page")p.pb=true}
+    if(tp){const fs=A(tp,"fo","font-size");if(fs&&!/%$/.test(fs))r.sz=Math.round((tw(fs)||0)/10);const fn=A(tp,"style","font-name");if(fn)r.font=faces[fn]||fn;const ff=A(tp,"fo","font-family");if(ff)r.font=ff.replace(/['"]/g,"");
+      const fw=A(tp,"fo","font-weight");if(fw)r.b=fw==="bold"||+fw>=600;const fst=A(tp,"fo","font-style");if(fst)r.i=fst!=="normal"}
+    return{p,r}};
+  for(const d of [S,C]){
+    for(const st of d.getElementsByTagNameNS(NS.style,"default-style"))if(A(st,"style","family")==="paragraph"){const x=readProps(st);Object.assign(def.p,x.p);Object.assign(def.r,x.r)}
+    for(const st of d.getElementsByTagNameNS(NS.style,"style")){const x=readProps(st);sty[A(st,"style","name")]={parent:A(st,"style","parent-style-name"),fam:A(st,"style","family"),...x}}
+  }
+  const resolve=(name,kind)=>{const chain=[];let n=name,g=0;while(n&&sty[n]&&g++<20){chain.push(sty[n]);n=sty[n].parent}const o=Object.assign({},kind==="p"?def.p:def.r);for(const s of chain.reverse())Object.assign(o,s[kind]);return o};
+  const resolveR=name=>{const chain=[];let n=name,g=0;while(n&&sty[n]&&g++<20){chain.push(sty[n]);n=sty[n].parent}const o={};for(const s of chain.reverse())Object.assign(o,s.r);return o};
+  // percorre um parágrafo juntando texto e trechos com formatação
+  function para(el,inTbl){
+    const sn=A(el,"text","style-name"),P=resolve(sn,"p"),R0=resolve(sn,"r");
+    const runs=[];let text="",draw=false,imgH=0;const extra=[];
+    const walk=(node,R)=>{for(const c of node.childNodes){
+      if(c.nodeType===3){const t=c.nodeValue;if(t){runs.push({t,...R});text+=t}continue}
+      if(c.nodeType!==1)continue;const ln=c.localName;
+      if(ln==="s"){const n=+(A(c,"text","c")||1);const t=" ".repeat(n);runs.push({t,...R});text+=t}
+      else if(ln==="tab"){runs.push({t:"\t",...R});text+="\t"}
+      else if(ln==="line-break"){runs.push({t:"\n",...R});text+="\n"}
+      else if(ln==="span"||ln==="a"||ln==="ruby"||ln==="ruby-base")walk(c,Object.assign({},R,resolveR(A(c,"text","style-name"))));
+      else if(ln==="frame"){draw=true;imgH+=tw(A(c,"svg","height"))||0;for(const tb of c.getElementsByTagNameNS(NS.draw,"text-box"))for(const p of tb.children){if(p.localName==="p"||p.localName==="h")extra.push(para(p,inTbl));else if(p.localName==="table")extra.push(mkTable(p))}}
+      else if(ln==="table")extra.push(mkTable(c));
+      else if(ln==="note"||ln==="annotation"||ln==="bookmark"||ln==="soft-page-break")continue;
+      else walk(c,R);
+    }};
+    walk(el,{sz:R0.sz,b:!!R0.b,i:!!R0.i,font:R0.font});
+    const o={text,trim:text.trim(),runs,style:sn||"",jc:P.jc||"left",line:P.line||240,after:P.after||0,before:P.before||0,first:P.first||0,left:P.left||0,right:P.right||0,inTbl,draw,imgH,pb:!!P.pb,el};
+    return extra.length?[o,...extra]:o;
+  }
+  function mkTable(c){const tsn=A(c,"table","style-name"),ts=[...C.getElementsByTagNameNS(NS.style,"style")].find(s=>A(s,"style","name")===tsn),tp=ts&&[...ts.children].find(x=>x.localName==="table-properties");
+    const al=tp&&A(tp,"table","align");const cells=[];for(const p of [...c.getElementsByTagNameNS(NS.text,"p"),...c.getElementsByTagNameNS(NS.text,"h")]){const x=para(p,true);(Array.isArray(x)?x:[x]).forEach(y=>{if(!y.tbl)cells.push(y)})}
+    return{tbl:true,el:c,jc:al==="center"?"center":al==="right"?"right":"left",rows:c.getElementsByTagNameNS(NS.table,"table-row").length,cells,cols:Math.max(1,c.getElementsByTagNameNS(NS.table,"table-column").length)}}
+  const seq=[],push=x=>Array.isArray(x)?x.forEach(y=>seq.push(y)):seq.push(x);
+  const officeText=C.getElementsByTagNameNS(NS.office,"text")[0];
+  const walkBody=node=>{for(const c of node.children){
+    const ln=c.localName;
+    if(ln==="p"||ln==="h")push(para(c,false));
+    else if(ln==="list"||ln==="list-item"||ln==="list-header"||ln==="section"||ln==="index-body"||ln==="table-of-content")walkBody(c);
+    else if(ln==="table")seq.push(mkTable(c));
+  }};
+  if(officeText)walkBody(officeText);
+  // página: primeiro layout usado pela página mestre padrão
+  const pl=[...S.getElementsByTagNameNS(NS.style,"page-layout")],mp=S.getElementsByTagNameNS(NS.style,"master-page")[0];
+  const lay=(mp&&pl.find(l=>A(l,"style","name")===A(mp,"style","page-layout-name")))||pl[0];
+  const lp=lay&&[...lay.children].find(c=>c.localName==="page-layout-properties");
+  const geo=lp?{pw:tw(A(lp,"fo","page-width")),ph:tw(A(lp,"fo","page-height")),top:tw(A(lp,"fo","margin-top")),bottom:tw(A(lp,"fo","margin-bottom")),left:tw(A(lp,"fo","margin-left")),right:tw(A(lp,"fo","margin-right"))}:null;
+  const hasPage=[...S.getElementsByTagNameNS(NS.style,"master-page")].some(m=>m.getElementsByTagNameNS(NS.text,"page-number").length>0);
+  const st=Mt.getElementsByTagNameNS(NS.meta,"document-statistic")[0],pc=st?+(A(st,"meta","page-count")||0):0;
+  const g=geo||{pw:11906,ph:16838,top:1417,bottom:1417,left:1417,right:1417},H=g.ph-g.top-g.bottom,Wd=g.pw-g.left-g.right;
+  const lh=(sz,line)=>(line&&line<=600?sz*10*1.15*line/240:line||sz*11.5);
+  const nL=(t,w,sz)=>{const cpl=Math.max(8,Math.floor(w/(sz*10*0.47)));return t.split("\n").reduce((a,l)=>a+Math.max(1,Math.ceil(l.length/cpl)),0)};
+  let segs=[],h=0,forced=0;
+  for(const x of seq){
+    if(x.tbl){const w=Wd/(x.cols||1);let rows=0;for(const tr of x.el.getElementsByTagNameNS(NS.table,"table-row")){let rh=0;for(const tc of tr.getElementsByTagNameNS(NS.table,"table-cell")){let ch=0;for(const p of tc.getElementsByTagNameNS(NS.text,"p"))ch+=nL(p.textContent,w-115,22)*lh(22,240);rh=Math.max(rh,ch)}h+=rh+60}continue}
+    if(x.pb&&h>0){segs.push(h);h=0;forced++}
+    const sz=(x.runs.find(r=>r.sz)||{}).sz||24,w=Wd-(x.left||0)-(x.right||0)-Math.max(0,x.first||0);
+    h+=(x.before||0)+(x.text.trim()||!x.draw?nL(x.text,w,sz)*lh(sz,x.line):0)+(x.after||0)+(x.imgH||0);
+  }
+  segs.push(h);
+  let pages=0;for(const hh of segs)pages+=Math.max(1,Math.ceil((hh-(forced?0.12*H:0))/H));
+  const sure=false;
+  return{kind:"odt",seq,geo,hasPage,pages,sure};
+}
+
+/* ---------- leitura de .doc (Word 97-2003): só o texto ---------- */
+// Formato binário: abre o "arquivo composto", acha o texto pela tabela de pedaços (piece table)
+// e o número de páginas no resumo do documento. A formatação não é lida.
+function cfbOpen(buf){
+  const u=new Uint8Array(buf),dv=new DataView(buf);
+  if(dv.getUint32(0,true)!==0xE011CFD0)throw new Error("o arquivo não parece ser um .doc do Word.");
+  const ss=1<<dv.getUint16(30,true),mss=1<<dv.getUint16(32,true),nFat=dv.getUint32(44,true),dir0=dv.getInt32(48,true),cutoff=dv.getUint32(56,true),mf0=dv.getInt32(60,true),nMf=dv.getUint32(64,true),df0=dv.getInt32(68,true);
+  const off=s=>(s+1)*ss;
+  const difat=[];for(let i=0;i<109&&difat.length<nFat;i++)difat.push(dv.getInt32(76+i*4,true));
+  let d=df0;while(d>=0&&difat.length<nFat){for(let i=0;i<ss/4-1&&difat.length<nFat;i++)difat.push(dv.getInt32(off(d)+i*4,true));d=dv.getInt32(off(d)+ss-4,true)}
+  const fat=[];for(const s of difat)for(let i=0;i<ss/4;i++)fat.push(dv.getInt32(off(s)+i*4,true));
+  const chain=(s,tbl)=>{const r=[];let g=0;while(s>=0&&g++<1e6){r.push(s);s=tbl[s]}return r};
+  const read=(s,size)=>{const out=new Uint8Array(size);let p=0;for(const x of chain(s,fat)){const n=Math.min(ss,size-p);if(n<=0)break;out.set(u.subarray(off(x),off(x)+n),p);p+=n}return out};
+  // diretório
+  const dirBytes=(()=>{const c=chain(dir0,fat),o=new Uint8Array(c.length*ss);c.forEach((x,i)=>o.set(u.subarray(off(x),off(x)+ss),i*ss));return o})();
+  const dd=new DataView(dirBytes.buffer),ents=[];
+  for(let i=0;i*128<dirBytes.length;i++){const b=i*128,nl=dd.getUint16(b+64,true);if(!nl)continue;let name="";for(let k=0;k<nl/2-1;k++)name+=String.fromCharCode(dd.getUint16(b+k*2,true));ents.push({name,type:dd.getUint8(b+66),start:dd.getInt32(b+116,true),size:dd.getUint32(b+120,true)})}
+  const root=ents.find(e=>e.type===5);
+  const ministream=root?read(root.start,root.size):new Uint8Array(0);
+  const mfat=[];{const c=mf0>=0?chain(mf0,fat):[];for(const s of c)for(let i=0;i<ss/4;i++)mfat.push(dv.getInt32(off(s)+i*4,true))}
+  const get=name=>{const e=ents.find(x=>x.name===name);if(!e)return null;
+    if(e.size<cutoff&&e.type===2){const out=new Uint8Array(e.size);let p=0;for(const x of chain(e.start,mfat)){const n=Math.min(mss,e.size-p);if(n<=0)break;out.set(ministream.subarray(x*mss,x*mss+n),p);p+=n}return out}
+    return read(e.start,e.size)};
+  return{get};
+}
+async function modelDoc(buf){
+  const cf=cfbOpen(buf),wd=cf.get("WordDocument");if(!wd)throw new Error("não encontrei o texto dentro do .doc.");
+  const w=new DataView(wd.buffer,wd.byteOffset,wd.byteLength);
+  if(w.getUint16(0,true)!==0xA5EC)throw new Error("versão do Word não reconhecida.");
+  const flags=w.getUint16(10,true);if(flags&0x0100)throw new Error("o .doc está protegido por senha.");
+  const tbl=cf.get(flags&0x0200?"1Table":"0Table");if(!tbl)throw new Error("estrutura do .doc incompleta.");
+  const ccpText=w.getInt32(76,true),fcClx=w.getUint32(418,true),lcbClx=w.getUint32(422,true);
+  const t=new DataView(tbl.buffer,tbl.byteOffset,tbl.byteLength);
+  let p=fcClx;while(p<fcClx+lcbClx&&t.getUint8(p)===1)p+=3+t.getUint16(p+1,true);
+  if(t.getUint8(p)!==2)throw new Error("não consegui localizar o texto do .doc.");
+  const lcb=t.getUint32(p+1,true),pl=p+5,n=(lcb-4)/12,cps=[];for(let i=0;i<=n;i++)cps.push(t.getInt32(pl+i*4,true));
+  const cp1252=new TextDecoder("windows-1252"),u16=new TextDecoder("utf-16le");let text="";
+  for(let i=0;i<n&&cps[i]<ccpText;i++){
+    const pcd=pl+(n+1)*4+i*8,fcv=t.getUint32(pcd+2,true),comp=!!(fcv&0x40000000),fc=fcv&0x3FFFFFFF,len=Math.min(cps[i+1],ccpText)-cps[i];
+    text+=comp?cp1252.decode(wd.subarray(fc/2,fc/2+len)):u16.decode(wd.subarray(fc,fc+len*2));
+  }
+  // campos: mantém só o resultado (entre 0x14 e 0x15), tira o código
+  let out="",depth=[];for(const ch of text){const c=ch.charCodeAt(0);if(c===0x13){depth.push(1);continue}if(c===0x14){if(depth.length)depth[depth.length-1]=2;continue}if(c===0x15){depth.pop();continue}if(depth.length&&depth[depth.length-1]===1)continue;out+=ch}
+  const seq=[];let inT=false;
+  for(let raw of out.split("\r")){
+    const cell=raw.includes("\x07");raw=raw.replace(/\x07/g," ").replace(/\x0b/g,"\n").replace(/\x0c/g,"").replace(/[\x01\x08]/g,"").replace(/\x1e/g,"-").replace(/\x1f/g,"").replace(/\xa0/g," ");
+    const draw=/[\x01\x08]/.test(raw);
+    seq.push({text:raw,trim:raw.trim(),runs:[{t:raw}],jc:"left",line:240,after:0,before:0,first:0,left:0,right:0,inTbl:cell,draw,style:""});
+  }
+  // número de páginas: resumo do documento (propriedade 14)
+  let pages=0;const si=cf.get("\x05SummaryInformation");
+  if(si){try{const d=new DataView(si.buffer,si.byteOffset,si.byteLength),so=d.getUint32(44,true),cnt=d.getUint32(so+4,true);
+    for(let i=0;i<cnt;i++){const id=d.getUint32(so+8+i*8,true),po=d.getUint32(so+12+i*8,true);if(id===14&&d.getUint16(so+po,true)===3)pages=d.getInt32(so+po+4,true)}}catch(e){}}
+  if(!pages){const wds=seq.reduce((a,x)=>a+words(x.text),0);pages=Math.max(1,Math.ceil(wds/330))}
+  return{kind:"doc",seq,geo:null,hasPage:false,pages,sure:pages>0&&!!si};
+}
+
+async function review(buf,fileName){
+  if(/\.pdf$/i.test(fileName))throw new Error("o revisor não lê PDF. Envie o relato em Word (.docx ou .doc) ou LibreOffice (.odt).");
+  const M=/\.odt$/i.test(fileName)?await modelOdt(buf):/\.doc$/i.test(fileName)?await modelDoc(buf):await modelDocx(buf);
+  return reviewModel(M,fileName);
+}
+
+function reviewModel(M,fileName){
+  const cfg={ev:$("c_ev").value.trim()||"Feira de Matemática",min:+$("c_min").value||1000,pg:+$("c_pg").value||7};
+  const cmOf=t=>(t/567).toFixed(2).replace(".",",");
+  const seq=M.seq,PDF=false,NOFMT=M.kind==="doc";
   const paras=seq.filter(x=>!x.tbl),ne=paras.filter(p=>p.trim);
   const C=[];const add=(cat,item,st,det)=>C.push({cat,item,st,det:det||""});
   const list=(arr,f=x=>x)=>arr.slice(0,3).map(x=>"<q>"+esc(cut(f(x)))+"</q>").join("; ")+(arr.length>3?" e mais "+(arr.length-3):"");
@@ -251,7 +407,7 @@ async function review(buf,fileName){
   const fi=re=>ne.findIndex(p=>re.test(p.trim.replace(/\s+/g," ")));
 
   // localizar partes
-  const iCat=fi(/^categoria\s*:/i),iMod=fi(/^modalidade\s*:/i),iInst=fi(/^institui[çc][õo]es participantes\s*:/i),iCont=fi(/^dados para contato/i);
+  const iCat=fi(/^categoria\s*:/i),iMod=fi(/^modalidade\s*:/i),iInst=fi(/^institui[çc](ões|oes|ão|ao)\s+participantes?\s*:/i),iCont=fi(/^dados para contato/i);
   const secI=SECS.map(([n,re])=>fi(re));
   const [iIntro,iMet,iConc,iRef]=secI;
   const iTitle=iCat>0?iCat-1:ne.findIndex(p=>!isLeft(p));
@@ -277,26 +433,26 @@ async function review(buf,fileName){
   add(O0,"Orientações e textos de exemplo removidos",lo.length?"no":"ok",lo.length?`${lo.length} trecho(s) do modelo ainda no arquivo: ${list(lo,p=>p.trim)}.`:"Nenhum trecho de instrução do modelo foi encontrado.");
 
   /* Formato geral */
-  const G="Formato geral",sp=D.getElementsByTagNameNS(W,"sectPr"),sec=sp[sp.length-1];
-  const pg=kid(sec,"pgSz"),mar=kid(sec,"pgMar"),pw=+at(pg,"w"),ph=+at(pg,"h");
-  add(G,"Folha A4 (21 × 29,7 cm)",Math.abs(pw-11906)<40&&Math.abs(ph-16838)<40?"ok":"no",`Documento: ${cmOf(pw)} × ${cmOf(ph)} cm.`);
-  for(const[k,l]of[["top","superior"],["bottom","inferior"],["left","esquerda"],["right","direita"]]){const v=+at(mar,k);add(G,`Margem ${l} de 2,5 cm`,Math.abs(v-1417)<=20?"ok":"no",`Encontrado: ${cmOf(v)} cm.`)}
-  const allRuns=ne.filter(p=>!isLeft(p)).flatMap(p=>p.runs.filter(r=>r.t.trim()));
+  const G="Formato geral";
+  if(M.geo){const{pw,ph}=M.geo;
+  add(G,"Folha A4 (21 × 29,7 cm)",Math.abs(pw-11906)<60&&Math.abs(ph-16838)<60?"ok":"no",`Documento: ${cmOf(pw)} × ${cmOf(ph)} cm.`);
+  for(const[k,l]of[["top","superior"],["bottom","inferior"],["left","esquerda"],["right","direita"]]){const v=M.geo[k];if(v==null)continue;
+    const tol=PDF?(k==="left"||k==="right"?140:230):20,off=Math.abs(v-1417);
+    add(G,`Margem ${l} de 2,5 cm`,off<=tol?"ok":PDF&&off<=tol+170?"obs":"no",`${PDF?"Medido no PDF":"Encontrado"}: ${cmOf(v)} cm.`)}}
+  const allRuns=ne.filter(p=>!isLeft(p)).flatMap(p=>p.runs.filter(r=>/[\p{L}\p{N}]/u.test(r.t)));
   const badF=allRuns.filter(r=>!norm(r.font||"").includes("times new roman"));
   add(G,"Fonte Times New Roman",badF.length?"no":"ok",badF.length?`${badF.length} trecho(s) em outra fonte (${esc([...new Set(badF.map(r=>r.font||"fonte do tema"))].join(", "))}): ${list(badF,r=>r.t)}.`:"");
-  const badS=bodyP.filter(p=>p.runs.some(r=>r.t.trim()&&r.sz&&r.sz!==24));
+  const badS=bodyP.filter(p=>p.runs.some(r=>/[\p{L}\p{N}]/u.test(r.t)&&r.sz&&(PDF?Math.abs(r.sz-24)>1:r.sz!==24)));
   add(G,"Tamanho 12 no texto",badS.length?"no":"ok",badS.length?`${badS.length} parágrafo(s) com outro tamanho: ${list(badS,p=>p.trim)}.`:"");
-  const badL=bodyP.filter(p=>!p.line||Math.abs(p.line-360)>12);
+  const badL=bodyP.filter(p=>PDF?(p.line&&Math.abs(p.line-360)>36):(!p.line||Math.abs(p.line-360)>12));
   add(G,"Espaçamento 1,5 entre linhas",badL.length?"no":"ok",badL.length?`${badL.length} parágrafo(s) com outro espaçamento: ${list(badL,p=>p.trim)}.`:"");
   const badJ=bodyP.filter(p=>!["both","distribute"].includes(p.jc));
   add(G,"Texto justificado",badJ.length?"no":"ok",badJ.length?`${badJ.length} parágrafo(s) não justificado(s): ${list(badJ,p=>p.trim)}.`:"");
-  const badI=bodyP.filter(p=>Math.abs(p.first-709)>30);
+  const badI=bodyP.filter(p=>Math.abs(p.first-709)>(PDF?80:30));
   add(G,"Parágrafo com recuo de 1,25 cm",badI.length?"no":"ok",badI.length?`${badI.length} parágrafo(s) sem o recuo: ${list(badI,p=>p.trim)}.`:"");
-  const hf=Object.keys(files).filter(k=>/header|footer/.test(k)).map(k=>files[k]).join("");
-  add(G,"Sem paginação",/\bPAGE\b/.test(hf)?"no":"ok",/\bPAGE\b/.test(hf)?"Remova o número de página do cabeçalho ou rodapé.":"");
+  add(G,"Sem paginação",M.hasPage?"no":"ok",M.hasPage?"Remova o número de página do cabeçalho ou rodapé.":"");
   add(G,`Mínimo de ${cfg.min} palavras (arquivo completo)`,allWords>=cfg.min?"ok":"no",`O arquivo tem ${allWords} palavras.`);
-  const est=estPages(seq,sec),appP=+((files["docProps/app.xml"]||"").match(/<Pages>(\d+)<\/Pages>/)||[])[1]||0;
-  const sure=appP>1||est.lrpb>0,pages=appP>1?appP:est.lrpb>0?est.lrpb+1:est.pages;
+  const sure=M.sure,pages=M.pages;
   add(G,`Até ${cfg.pg} páginas`,pages<=cfg.pg?"ok":(sure||pages>cfg.pg+1?"no":"obs"),`${sure?"O arquivo registra":"Estimativa:"} ${pages} página(s)${!sure&&pages===cfg.pg+1?"; pode estar acima do limite, confira no Word":""}.`);
 
   /* Identificação do trabalho */
@@ -400,7 +556,7 @@ async function review(buf,fileName){
     add(Q,"Referências em ordem alfabética",bo?"no":"ok",bo?`Primeira fora de ordem: <q>${esc(cut(bo.txt,60))}</q>.`:"");
     const up=rs.filter(r=>!/^[\p{Lu}][\p{Lu}'’\s-]*[,.]/u.test(r.txt));
     add(Q,"Sobrenome do autor em maiúsculas na referência",up.length?"no":"ok",up.length?`Ajuste: ${list(up,r=>r.txt)}.`:"");
-    const bf=refs.filter(p=>p.runs.some(r=>r.t.trim()&&(r.sz!==24||!norm(r.font||"").includes("times new roman"))));
+    const bf=refs.filter(p=>p.runs.some(r=>/[\p{L}\p{N}]/u.test(r.t)&&((PDF?Math.abs(r.sz-24)>1:r.sz!==24)||!norm(r.font||"").includes("times new roman"))));
     add(Q,"Referências em Times New Roman 12",bf.length?"no":"ok",bf.length?`${list(bf,p=>p.trim)}.`:"");
     const bl=refs.filter(p=>p.line&&p.line>260);
     add(Q,"Referências com espaçamento simples",bl.length?"no":"ok",bl.length?`${bl.length} referência(s) com espaçamento maior.`:"");
@@ -437,9 +593,11 @@ async function review(buf,fileName){
   const bp=scope.filter(p=>/\S +[,;.:!?](\s|$)/.test(p.text));
   add(Y,"Sem espaço antes de pontuação",bp.length?"no":"ok",bp.length?`${list(bp,p=>p.trim.slice(Math.max(0,p.trim.search(/\S +[,;.:!?]/)-25)))}.`:"");
 
+  if(NOFMT){const FMT=/^(Folha A4|Margem |Fonte Times|Tamanho 12|Espaçamento 1,5|Texto justificado|Parágrafo com recuo|Sem paginação|Título centralizado|Categoria centralizada|Modalidade centralizada|Nomes centralizados|Instituições participantes centralizadas|Citações longas|Referências em Times|Referências com espaçamento|Referências justificadas)|: maiúsculas, negrito, centralizado|: legenda centralizada|: fonte abaixo|: centralizada no texto/;
+    for(let i=C.length-1;i>=0;i--)if(FMT.test(C[i].item))C.splice(i,1)}
   const fonts=[...new Set(bodyRuns.map(r=>r.font).filter(Boolean))];
   const first=(auth[0]&&auth[0].trim.split(/[;,]/)[0].trim().split(/\s+/).pop())||"autor";
-  return{checks:C,cfg,fileName,info:{cat:iCat>=0?ne[iCat].trim.replace(/^[^:]+:\s*/,""):"—",mod:iMod>=0?ne[iMod].trim.replace(/^[^:]+:\s*/,""):"—",pages:(sure?"":"≈ ")+pages,words:allWords,font:fonts[0]||"—",spacing:bodyP.length&&bodyP.every(p=>p.line===360)?"1,5":"misto"},
+  return{checks:C,cfg,fileName,info:{cat:iCat>=0?ne[iCat].trim.replace(/^[^:]+:\s*/,""):"—",mod:iMod>=0?ne[iMod].trim.replace(/^[^:]+:\s*/,""):"—",pages:(sure?"":"≈ ")+pages,words:allWords,font:NOFMT?"não verificada (.doc)":fonts[0]||"—",spacing:NOFMT?"não verificado (.doc)":bodyP.length&&bodyP.filter(p=>p.line).every(p=>PDF?Math.abs(p.line-360)<=36:p.line===360)?"1,5":"misto"},
     code:new Date().toISOString().slice(0,10).replace(/-/g,"")+Math.random().toString(36).slice(2,7).toUpperCase(),
     sug:"relato_"+norm(first).replace(/[^a-z]/g,"")+"_01",title:tt.trim};
 }
@@ -504,7 +662,7 @@ async function run(buf,name){
   finally{$("report").classList.remove("busy")}
 }
 const drop=$("drop"),fi=$("file");
-const pick=f=>{if(!f)return;if(/\.doc$/i.test(f.name)){$("err").textContent="Arquivo .doc antigo: abra no Word e use “Salvar como” .docx antes de enviar.";return}if(!/\.docx$/i.test(f.name)){$("err").textContent="Envie um arquivo .docx.";return}if(f.size>16e6){$("err").textContent="Arquivo maior que 16 MB.";return}f.arrayBuffer().then(b=>run(b,f.name))};
+const pick=f=>{if(!f)return;if(/\.pdf$/i.test(f.name)){$("err").textContent="O revisor não lê PDF. Envie o relato em Word (.docx ou .doc) ou LibreOffice (.odt).";return}if(!/\.(docx|odt|doc)$/i.test(f.name)){$("err").textContent="Envie o relato em .docx, .odt ou .doc.";return}if(f.size>16e6){$("err").textContent="Arquivo maior que 16 MB.";return}f.arrayBuffer().then(b=>run(b,f.name))};
 drop.onclick=()=>fi.click();
 drop.onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();fi.click()}};
 fi.onchange=()=>pick(fi.files[0]);
